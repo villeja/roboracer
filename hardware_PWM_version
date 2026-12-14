@@ -1,0 +1,483 @@
+#!/usr/bin/env python3
+"""
+Lidar track-follower: VLP-16 (UDP/Ethernet) -> Raspberry Pi 5 -> ESC + steering servo.
+
+Algorithm: "follow the gap" (F1TENTH style)
+1. Slice the point cloud to a horizontal slab (walls / cones at car height).
+2. Build a 1-degree range scan over the front field of view.
+3. Zero out a safety bubble around the closest obstacle.
+4. Steer toward the middle of the widest remaining gap.
+5. Slow down in corners / when something is ahead, stop if blocked or lidar goes stale.
+
+Servo / ESC output - two backends (select with --pwm):
+  hardware (default): RP1 hardware PWM through sysfs. Rock-steady pulses, no CPU-load jitter.
+      /boot/firmware/config.txt -> dtoverlay=pwm-2chan   (then reboot)
+      GPIO12 (pin 32) -> steering servo signal, GPIO13 (pin 33) -> ESC signal
+      Needs root for /sys/class/pwm:  sudo python3 autonomous_car.py   (venv: sudo /path/to/venv/bin/python ...)
+  gpiozero: software PWM through gpiozero + lgpio (sudo apt install python3-gpiozero python3-lgpio).
+      Any GPIO pins (cfg.servo_pin / cfg.esc_pin). Can jitter when the CPU is busy.
+  Either way: common ground between Pi, ESC and servo.
+
+Usage:
+  python3 autonomous_car.py --dry-run            # live lidar, no motors, prints commands
+  python3 autonomous_car.py --pcap capture.pcap  # replay a recording, no motors
+  python3 autonomous_car.py                      # drive (wheels off the ground first!)
+"""
+import argparse
+import glob
+import os
+import signal
+import socket
+import subprocess
+import threading
+import time
+from dataclasses import dataclass
+
+import numpy as np
+import velodyne_decoder as vd
+
+
+# ----------------------------------------------------------------------------
+# Configuration - tune these
+# ----------------------------------------------------------------------------
+@dataclass
+class Cfg:
+    # --- Lidar ---
+    udp_port: int = 2369   # must match the lidar "Data Port"
+    rpm: int = 600                 # VLP-16 default 600 rpm (10 Hz)
+    lidar_yaw_deg: float = 90.0     # extra rotation if the sensor's cable/zero isn't facing forward
+    z_min: float = -0.10           # slab relative to the sensor (m). Adjust to your mounting height
+    z_max: float = 0.25            # so that it catches walls/cones but not the floor
+    min_range: float = 0.15        # ignore car body / sensor housing
+    max_range: float = 6.0
+
+    # --- Planner ---
+    fov_deg: float = 180.0         # forward field of view used for planning
+    bubble_m: float = 0.30         # safety radius around the nearest obstacle (~half car width + margin)
+    gap_thresh_m: float = 1.2      # ranges above this count as "free"
+    front_cone_deg: float = 15.0   # +/- cone used for the front-clearance check
+    stop_dist_m: float = 0.3
+    slow_dist_m: float = 0.5
+    steer_gain: float = 0.9        # target angle -> steering command
+    steer_smooth: float = 0.5      # 0 = no smoothing, 0.9 = very laggy
+    max_steer_deg: float = 28.0    # steering angle that equals full servo travel
+
+    # --- Speed (0..1 "fraction", no wheel-speed feedback on this car) ---
+    speed_max: float = 0.6
+    speed_min: float = 0.3
+
+    # --- Servo (DL3017) ---
+    servo_center_us: int = 1500
+    servo_range_us: int = 400      # +/- from center at full lock. Reduce if the servo binds!
+    steer_invert: bool = True     # flip if the car steers the wrong way
+
+    # --- ESC (Hobbywing QuicRun Fusion SE, forward < 1500 us) ---
+    esc_neutral_us: int = 1500
+    esc_fwd_min_us: int = 1455     # just below neutral dead-band -> wheels start turning forward
+    esc_fwd_max_us: int = 1300     # KEEP CLOSE TO NEUTRAL at first (lower us = faster forward).
+    esc_arm_seconds: float = 3.0
+
+    # --- Output backend ---
+    pwm_backend: str = "hardware"  # "hardware" or "gpiozero"
+    # --- GPIO pins, gpiozero backend only (BCM numbering). Hardware backend always uses GPIO12/13 ---
+    servo_pin: int = 12
+    esc_pin: int = 13
+
+    # --- Loop / safety ---
+    loop_hz: float = 40.0
+    lidar_timeout_s: float = 0.30
+
+
+# ----------------------------------------------------------------------------
+# Lidar input
+# ----------------------------------------------------------------------------
+def extract_points(result) -> np.ndarray:
+    """velodyne_decoder returns either an object with .points or a (stamp, points) tuple."""
+    pts = result.points if hasattr(result, "points") else result[1]
+    return np.asarray(pts)[:, :3].astype(np.float32)  # columns: x, y, z (...intensity, time, ring)
+
+
+def make_vd_config(cfg: Cfg):
+    """Build a velodyne_decoder Config; the API differs between package versions."""
+    try:  # newer versions: Model enum, no rpm argument
+        return vd.Config(model=vd.Model.VLP16, min_range=cfg.min_range, max_range=cfg.max_range + 5.0)
+    except (AttributeError, TypeError):  # older versions: string model + rpm
+        return vd.Config(model="VLP-16", rpm=cfg.rpm)
+
+
+class LidarSource(threading.Thread):
+    """Receives UDP packets from the VLP-16 (or replays a pcap) and keeps the latest full scan."""
+
+    def __init__(self, cfg: Cfg, pcap: str | None = None):
+        super().__init__(daemon=True)
+        self.cfg, self.pcap = cfg, pcap
+        self.vd_cfg = make_vd_config(cfg)
+        self.lock = threading.Lock()
+        self.latest = None
+        self.latest_t = 0.0
+        self.stop_flag = threading.Event()
+        self.t_start = time.time()
+        self.n_packets = self.n_bad_size = self.n_scans = 0
+        self.last_len = 0
+        self.last_addr = None
+        self.last_error = None
+
+    def _publish(self, pts):
+        with self.lock:
+            self.latest, self.latest_t = pts, time.time()
+
+    def get(self):
+        with self.lock:
+            return self.latest, self.latest_t
+
+    def run(self):
+        if self.pcap:
+            self._run_pcap()
+        else:
+            self._run_udp()
+
+    def _run_pcap(self):
+        while not self.stop_flag.is_set():
+            for result in vd.read_pcap(self.pcap, self.vd_cfg):
+                if self.stop_flag.is_set():
+                    return
+                self._publish(extract_points(result))
+                time.sleep(1.0 / (self.cfg.rpm / 60.0))  # pace at the sensor's rotation rate
+            time.sleep(0.2)
+
+    def stats(self) -> str:
+        msg = (f"[lidar] packets={self.n_packets} bad_size={self.n_bad_size} scans={self.n_scans} "
+               f"last_len={self.last_len} from={self.last_addr} err={self.last_error}")
+        if self.n_packets == 0 and time.time() - self.t_start > 3:
+            msg += ("\n        -> NO UDP packets reaching port %d. Check: Pi eth0 static IP in 192.168.1.x, "
+                    "lidar destination IP/port, cable, 'sudo tcpdump -i eth0 -n udp port %d'"
+                    % (self.cfg.udp_port, self.cfg.udp_port))
+        return msg
+
+    def _run_udp(self):
+        try:
+            decoder = vd.StreamDecoder(self.vd_cfg)
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024)
+            sock.bind(("", self.cfg.udp_port))
+            sock.settimeout(0.5)
+        except Exception as e:
+            self.last_error = f"init: {e!r}"
+            return
+        while not self.stop_flag.is_set():
+            try:
+                data, addr = sock.recvfrom(2048)
+            except socket.timeout:
+                continue
+            self.n_packets += 1
+            self.last_len, self.last_addr = len(data), addr
+            if len(data) != 1206:  # VLP-16 data packet size; position packets (512 B) etc. are ignored
+                self.n_bad_size += 1
+                continue
+            try:
+                result = decoder.decode(time.time(), data)
+                if result is not None:
+                    self._publish(extract_points(result))
+                    self.n_scans += 1
+            except Exception as e:  # keep running, but show what went wrong
+                self.last_error = repr(e)
+
+
+# ----------------------------------------------------------------------------
+# Planner: follow the gap
+# ----------------------------------------------------------------------------
+def plan(pts: np.ndarray, cfg: Cfg):
+    """
+    Returns (steer_deg, front_clear_m) or None if the scan is unusable.
+    steer_deg: positive = left, negative = right.
+
+    Axis convention: Velodyne azimuth 0 deg points along +Y, +X is to the right.
+    If your car drives "sideways" relative to the scan, adjust cfg.lidar_yaw_deg.
+    """
+    x, y, z = pts[:, 0], pts[:, 1], pts[:, 2]
+    rng = np.hypot(x, y)
+    m = (z > cfg.z_min) & (z < cfg.z_max) & (rng > cfg.min_range) & (rng < cfg.max_range)
+    if m.sum() < 30:
+        return None
+
+    ang = np.degrees(np.arctan2(-x[m], y[m])) + cfg.lidar_yaw_deg  # 0 = forward, + = left
+    ang = (ang + 180.0) % 360.0 - 180.0
+    r = rng[m]
+
+    half = cfg.fov_deg / 2.0
+    sel = np.abs(ang) <= half
+    if sel.sum() < 20:
+        return None
+    n = int(cfg.fov_deg) + 1
+    idx = np.clip(np.round(ang[sel] + half).astype(int), 0, n - 1)
+    ranges = np.full(n, cfg.max_range, dtype=np.float32)
+    np.minimum.at(ranges, idx, r[sel])  # nearest return per 1-degree bin
+
+    # Front clearance
+    c0 = int(half - cfg.front_cone_deg)
+    c1 = int(half + cfg.front_cone_deg) + 1
+    front_clear = float(ranges[c0:c1].min())
+
+    # Safety bubble around the nearest obstacle
+    free = ranges.copy()
+    i0 = int(np.argmin(free))
+    d0 = max(float(free[i0]), cfg.bubble_m)
+    bw = np.degrees(np.arcsin(min(1.0, cfg.bubble_m / d0)))
+    free[max(0, int(i0 - bw)): min(n, int(i0 + bw) + 1)] = 0.0
+
+    # Find the widest gap of "free" bins
+    mask = np.concatenate(([0], (free > cfg.gap_thresh_m).astype(np.int8), [0]))
+    d = np.diff(mask)
+    starts, ends = np.where(d == 1)[0], np.where(d == -1)[0]
+    if len(starts) == 0:
+        return 0.0, front_clear  # nowhere to go -> caller will stop based on front_clear
+    k = int(np.argmax(ends - starts))
+    s, e = int(starts[k]), int(ends[k])
+
+    seg = np.convolve(free[s:e], np.ones(5) / 5.0, mode="same")
+    center = (s + e - 1) / 2.0
+    farthest = s + int(np.argmax(seg))
+    target = 0.5 * (center + farthest)  # blend: middle of gap + deepest point
+    target_deg = target - half
+    return float(target_deg * cfg.steer_gain), front_clear
+
+
+# ----------------------------------------------------------------------------
+# Vehicle outputs
+# ----------------------------------------------------------------------------
+def us_to_value(us: float) -> float:
+    """Pulse width in us (1000..2000) -> gpiozero Servo value (-1..1); 1500 us = 0."""
+    return float(np.clip((us - 1500.0) / 500.0, -1.0, 1.0))
+
+
+class GpiozeroPWM:
+    """Software PWM via gpiozero.Servo (lgpio pin factory)."""
+
+    def __init__(self, pin: int, init_us: float):
+        from gpiozero import Servo  # imported lazily so the hardware backend doesn't need it
+        self.dev = Servo(pin, initial_value=us_to_value(init_us),
+                         min_pulse_width=1.0 / 1000, max_pulse_width=2.0 / 1000, frame_width=20.0 / 1000)
+
+    def set_us(self, us: float):
+        self.dev.value = us_to_value(us)
+
+    def close(self):
+        self.dev.close()
+
+
+class SysfsPWM:
+    """RP1 hardware PWM via /sys/class/pwm (50 Hz)."""
+
+    def __init__(self, chip: int, channel: int, init_us: float, freq_hz: int = 50):
+        self.base = f"/sys/class/pwm/pwmchip{chip}"
+        self.path = f"{self.base}/pwm{channel}"
+        if not os.path.isdir(self.path):
+            self._write(f"{self.base}/export", channel)
+            for _ in range(60):  # wait for the node + permissions to appear
+                if os.path.isdir(self.path) and os.access(f"{self.path}/enable", os.W_OK):
+                    break
+                time.sleep(0.05)
+        self._write(f"{self.path}/duty_cycle", 0)
+        self._write(f"{self.path}/period", int(1e9 / freq_hz))
+        self._write(f"{self.path}/duty_cycle", int(init_us * 1000))
+        self._write(f"{self.path}/enable", 1)
+
+    @staticmethod
+    def _write(path, value):
+        with open(path, "w") as f:
+            f.write(str(value))
+
+    def set_us(self, us: float):
+        self._write(f"{self.path}/duty_cycle", int(us * 1000))
+
+    def close(self):
+        try:
+            self._write(f"{self.path}/enable", 0)
+        except OSError:
+            pass
+
+
+def find_pwm_chip() -> int:
+    """Prefer the RP1 PWM0 block (the one that drives GPIO12/13 on a Pi 5); else any chip with >=2 channels."""
+    env = os.environ.get("PWM_CHIP")
+    if env is not None:
+        return int(env)
+    chips = sorted(glob.glob("/sys/class/pwm/pwmchip*"))
+    for c in chips:
+        if "1f00098000" in os.path.realpath(c):  # RP1 PWM0 base address
+            return int(c.replace("/sys/class/pwm/pwmchip", ""))
+    for c in reversed(chips):
+        try:
+            if int(open(f"{c}/npwm").read()) >= 2:
+                print(f"[pwm] WARNING: RP1 PWM0 not found, falling back to {c} -> {os.path.realpath(c)}")
+                return int(c.replace("/sys/class/pwm/pwmchip", ""))
+        except OSError:
+            continue
+    raise RuntimeError("No PWM chip found. Add 'dtoverlay=pwm-2chan' to /boot/firmware/config.txt and reboot, "
+                       "or run with --pwm gpiozero.")
+
+
+def mux_pwm_pins():
+    """Route GPIO12/13 to PWM0_CHAN0/1 (alt0). Done here because the overlay may not set it at boot."""
+    for pin in (12, 13):
+        try:
+            subprocess.run(["pinctrl", "set", str(pin), "a0"], check=True)
+        except Exception as e:
+            print(f"[pwm] WARNING: could not run 'pinctrl set {pin} a0': {e!r}")
+
+
+class Car:
+    SERVO_STEP_US = 4  # outputs are quantised so tiny noise doesn't cause constant pulse changes
+    ESC_STEP_US = 2
+
+    def __init__(self, cfg: Cfg, dry_run: bool):
+        self.cfg = cfg
+        self.servo = self.esc = None
+        self._last = {}
+        if dry_run:
+            return
+        if cfg.pwm_backend == "hardware":
+            chip = find_pwm_chip()
+            print(f"[pwm] hardware PWM on pwmchip{chip} = {os.path.realpath(f'/sys/class/pwm/pwmchip{chip}')}")
+            mux_pwm_pins()
+            self.servo = SysfsPWM(chip, 0, cfg.servo_center_us)
+            self.esc = SysfsPWM(chip, 1, cfg.esc_neutral_us)
+        else:
+            print(f"[pwm] gpiozero software PWM (servo=GPIO{cfg.servo_pin}, esc=GPIO{cfg.esc_pin})")
+            self.esc = GpiozeroPWM(cfg.esc_pin, cfg.esc_neutral_us)
+            self.servo = GpiozeroPWM(cfg.servo_pin, cfg.servo_center_us)
+
+    def _out(self, dev, key: str, us: float, step: int) -> int:
+        us = int(round(us / step) * step)
+        if dev is not None and self._last.get(key) != us:  # only touch the output when it changes
+            dev.set_us(us)
+            self._last[key] = us
+        return us
+
+    def arm(self):
+        print(f"[esc] arming at neutral for {self.cfg.esc_arm_seconds:.1f}s ...")
+        self.neutral()
+        time.sleep(self.cfg.esc_arm_seconds)
+
+    def steer(self, steer_deg: float) -> int:
+        c = self.cfg
+        frac = float(np.clip(steer_deg / c.max_steer_deg, -1.0, 1.0))
+        if c.steer_invert:
+            frac = -frac
+        return self._out(self.servo, "servo", c.servo_center_us + frac * c.servo_range_us, self.SERVO_STEP_US)
+
+    def throttle(self, speed: float) -> int:
+        """speed 0..1 -> forward pulse (< 1500 us). 0 = neutral."""
+        c = self.cfg
+        if speed <= 0.0:
+            us = c.esc_neutral_us
+        else:
+            us = c.esc_fwd_min_us - np.clip(speed, 0, 1) * (c.esc_fwd_min_us - c.esc_fwd_max_us)
+        return self._out(self.esc, "esc", us, self.ESC_STEP_US)
+
+    def neutral(self):
+        self.throttle(0.0)
+        self._out(self.servo, "servo", self.cfg.servo_center_us, self.SERVO_STEP_US)
+
+    def shutdown(self):
+        self.neutral()
+        time.sleep(0.2)
+        for dev in (self.esc, self.servo):
+            if dev:
+                dev.close()
+
+
+# ----------------------------------------------------------------------------
+# Main loop
+# ----------------------------------------------------------------------------
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--dry-run", action="store_true", help="no PWM output, print commands")
+    ap.add_argument("--pcap", help="replay a pcap instead of live UDP (implies --dry-run)")
+    ap.add_argument("--pwm", choices=["hardware", "gpiozero"], help="output backend (default: hardware)")
+    args = ap.parse_args()
+
+    cfg = Cfg()
+    if args.pwm:
+        cfg.pwm_backend = args.pwm
+    dry = args.dry_run or bool(args.pcap)
+
+    lidar = LidarSource(cfg, args.pcap)
+    lidar.start()
+    car = Car(cfg, dry)
+
+    running = True
+
+    def _stop(*_):
+        nonlocal running
+        running = False
+
+    signal.signal(signal.SIGINT, _stop)
+    signal.signal(signal.SIGTERM, _stop)
+
+    try:
+        if not dry:
+            car.arm()
+        print("[run] waiting for lidar ...")
+        steer_f = 0.0
+        last_print = 0.0
+        period = 1.0 / cfg.loop_hz
+        last_scan_t = 0.0
+        speed, front, steer_cmd = 0.0, 0.0, 0.0
+        speed_f = 0.0
+        note = ""
+
+        while running:
+            t0 = time.time()
+            pts, t_scan = lidar.get()
+
+            # Watchdog: no fresh data -> stop
+            if pts is None or (t0 - t_scan) > cfg.lidar_timeout_s:
+                car.throttle(0.0)
+                speed = 0.0
+                speed_f = 0.0
+                note = "no fresh lidar scan -> neutral"
+            elif t_scan != last_scan_t:  # only re-plan on a new scan
+                last_scan_t = t_scan
+                result = plan(pts, cfg)
+                if result is None:
+                    car.throttle(0.0)
+                    speed = 0.0
+                    speed_f = 0.0
+                    note = "plan failed: too few points in z-slab (check z_min/z_max) -> neutral"
+                else:
+                    note = ""
+                    steer_cmd, front = result
+                    steer_f = cfg.steer_smooth * steer_f + (1 - cfg.steer_smooth) * steer_cmd
+                    car.steer(steer_f)
+
+                    if front < cfg.stop_dist_m:
+                        speed = 0.0
+                        note = "BLOCKED: obstacle closer than stop_dist_m in front cone -> neutral"
+                    else:
+                        turn = min(1.0, abs(steer_f) / cfg.max_steer_deg)
+                        speed = cfg.speed_max - (cfg.speed_max - cfg.speed_min) * turn
+                        clear = (front - cfg.stop_dist_m) / (cfg.slow_dist_m - cfg.stop_dist_m)
+                        speed *= float(np.clip(clear, 0.4, 1.0))
+                    # low-pass the throttle so scan-to-scan noise doesn't make the motor surge
+                    speed = 0.0 if speed <= 0.0 else 0.7 * speed_f + 0.3 * speed
+                    speed_f = speed
+                    car.throttle(speed)
+
+            if t0 - last_print > 0.25:
+                last_print = t0
+                age = (t0 - t_scan) if pts is not None else float("nan")
+                print(f"{'DRY ' if dry else ''}steer={steer_f:+6.1f} deg  speed={speed:4.2f}  front={front:4.2f} m  "
+                      f"lidar_age={age:4.2f}s  servo={car._last.get('servo', '-')}us esc={car._last.get('esc', '-')}us  {note}")
+                if pts is None and not args.pcap:
+                    print(lidar.stats())
+
+            time.sleep(max(0.0, period - (time.time() - t0)))
+    finally:
+        print("\n[stop] neutral + shutdown")
+        lidar.stop_flag.set()
+        car.shutdown()
+
+
+if __name__ == "__main__":
+    main()
